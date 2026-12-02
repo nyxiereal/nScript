@@ -96,8 +96,8 @@ function New-NsConfig {
         'firefox.exe' = @('AppData\Roaming\Mozilla\Firefox\Profiles', 'AppData\Local\Mozilla\Firefox\Profiles', 'AppData\Roaming\Mozilla\Firefox\profiles.ini')
         'chrome.exe' = @('AppData\Local\Google\Chrome\User Data')
         'msedge.exe' = @('AppData\Local\Microsoft\Edge\User Data')
-        'opera.exe' = @('AppData\Roaming\Opera Software\Opera Stable', 'AppData\Local\Opera Software\Opera Stable', 'AppData\Local\Programs\Opera')
-        'opera_gx.exe' = @('AppData\Roaming\Opera Software\Opera GX Stable', 'AppData\Local\Opera Software\Opera GX Stable', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Przeglądarka Opera GX.lnk', 'AppData\Local\Programs\Opera GX')
+        # Opera and Opera GX both run as opera.exe.
+        'opera.exe' = @('AppData\Roaming\Opera Software\Opera Stable', 'AppData\Local\Opera Software\Opera Stable', 'AppData\Local\Programs\Opera', 'AppData\Roaming\Opera Software\Opera GX Stable', 'AppData\Local\Opera Software\Opera GX Stable', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Przeglądarka Opera GX.lnk', 'AppData\Local\Programs\Opera GX')
         'brave.exe' = @('AppData\Local\BraveSoftware\Brave-Browser\User Data', 'AppData\Roaming\BraveSoftware')
         'vivaldi.exe' = @('AppData\Local\Vivaldi\User Data', 'AppData\Roaming\Vivaldi')
         'avgsecurebrowser.exe' = @('AppData\Local\AVG\Browser\User Data', 'AppData\Roaming\AVG\Browser')
@@ -123,7 +123,7 @@ function New-NsConfig {
         AppData = $AppData; LocalAppData = $LocalAppData
         WindowsDirectory = $WindowsDirectory
         BackupDirectory = [IO.Path]::Combine($h, '.nScript', 'registry-backups')
-        UserDirectories = $directories; BrowserInformation = $browsers
+        UserDirectories = @($directories | Select-Object -Unique); BrowserInformation = $browsers
         ExcludedExtensions = @('.iso', '.lnk')
     }
 }
@@ -139,18 +139,12 @@ function Test-NsProtectedPath {
 
 function Test-NsCriticalPath {
     param([string]$Path)
-    $pathText = $Path.TrimEnd('\', '/')
-    foreach ($critical in @('C:\Windows\System32', 'C:\Windows\SysWOW64',
-                            'C:\Program Files\Windows NT', 'C:\Program Files (x86)\Windows NT')) {
-        if ($pathText.Equals($critical, [StringComparison]::OrdinalIgnoreCase) -or
-            $pathText.StartsWith($critical + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    }
-    return $false
+    return ($Path -match '^[A-Za-z]:[\\/](?:Windows[\\/](?:System32|SysWOW64)|Program Files(?: \(x86\))?[\\/]Windows NT)(?:[\\/]|$)')
 }
 
 function Test-NsExcludedFile {
     param([string]$Path, [string[]]$ExcludedExtensions)
-    $name = [IO.Path]::GetFileName($Path)
+    $name = [IO.Path]::GetFileName($Path.Replace('\', [IO.Path]::DirectorySeparatorChar))
     $ext = [IO.Path]::GetExtension($name)
     if ($ExcludedExtensions -notcontains $ext) { return $false }
     foreach ($word in @('roblox', 'y8 browser', 'y8-browser', 'y8browser', 'paradox',
@@ -169,31 +163,16 @@ function Test-NsEligibleFile {
 
 function Assert-NsSafePath {
     param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:[\\/]' -or
-        $Path -match '(^|[\\/])\.\.([\\/]|$)' -or $Path -match '^\\\\[?.]\\' -or
-        $Path -match '~[0-9]+([\\/]|$)') { throw "Unsafe path: $Path" }
-    $full = [IO.Path]::GetFullPath($Path)
-    $root = [IO.Path]::GetPathRoot($full)
-    if ($full.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/') -or
-        (Test-NsCriticalPath $full) -or (Test-NsProtectedPath $full)) { throw "Protected path: $Path" }
-    # Inspect every ancestor before Get-ChildItem; never follow junctions/symlinks into another tree.
-    $current = $root
-    $rest = $full.Substring($root.Length).Split(@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
-    foreach ($part in $rest) {
-        $current = [IO.Path]::Combine($current, $part)
-        try { $entry = Get-Item -LiteralPath $current -Force -ErrorAction Stop }
-        catch {
-            if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }
-            throw
-        }
-        if ($entry.PSProvider.Name -ne 'FileSystem' -or
-            ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Reparse point in path: $current" }
-    }
+    Assert-NsWindowsPath -Path $Path -NoReparse
+    if ((Test-NsCriticalPath $Path) -or (Test-NsProtectedPath $Path)) { throw "Protected path: $Path" }
 }
 
 function Invoke-NsWalk {
     param([string]$Path, [hashtable]$Stats, [switch]$Unconditional,
           [switch]$IgnoreAge, [switch]$KeepRoot, [datetime]$Cutoff, [string[]]$ExcludedExtensions)
+    # Enumerated child names can also contain aliases that Windows normalizes.
+    try { Assert-NsWindowsPath -Path $Path }
+    catch { $Stats.FailedFiles++; throw }
     if ((Test-NsProtectedPath $Path) -or (Test-NsCriticalPath $Path)) {
         $Stats.SkippedFiles++; return
     }
@@ -215,25 +194,25 @@ function Invoke-NsWalk {
         catch { $Stats.FailedFiles++; throw }
         return
     }
-    $failures = @()
+    $failure = $null
     try { $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) }
     catch { $Stats.FailedFiles++; throw }
     foreach ($child in $children) {
         try {
             Invoke-NsWalk -Path $child.FullName -Stats $Stats -Unconditional:$Unconditional `
                 -IgnoreAge:$IgnoreAge -Cutoff $Cutoff -ExcludedExtensions $ExcludedExtensions
-        } catch { $failures += $_ }
+        } catch { if ($null -eq $failure) { $failure = $_ } }
     }
-    if (-not $KeepRoot -and $failures.Count -eq 0) {
+    if (-not $KeepRoot -and $null -eq $failure) {
         try {
             # A protected/reparse/young child stays in place. Do not recurse or force a parent deletion.
-            if (@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop).Count -eq 0) {
+            if ($null -eq (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First 1)) {
                 [IO.Directory]::Delete($Path, $false)
                 $Stats.DeletedFolders++
             }
-        } catch { $Stats.FailedFiles++; $failures += $_ }
+        } catch { $Stats.FailedFiles++; $failure = $_ }
     }
-    if ($failures.Count) { throw "Could not completely clean ${Path}: $($failures[0])" }
+    if ($null -ne $failure) { throw "Could not completely clean ${Path}: $failure" }
 }
 
 function Remove-NsTree {
@@ -258,6 +237,13 @@ function Invoke-NsFileCleanup {
     }
 }
 
+function Select-NsSessionProcesses {
+    param([object[]]$Processes, [int]$SessionId = ([Diagnostics.Process]::GetCurrentProcess().SessionId))
+    foreach ($process in $Processes) {
+        if ($null -ne $process -and $process.SessionId -eq $SessionId) { $process }
+    }
+}
+
 function Invoke-NsBrowserCleanup {
     param([hashtable]$Config, [hashtable]$Stats, [bool]$ForceMode)
     $owners = @{}
@@ -270,13 +256,22 @@ function Invoke-NsBrowserCleanup {
     $running = @{}
     foreach ($processName in $Config.BrowserInformation.Keys) {
         $name = [IO.Path]::GetFileNameWithoutExtension($processName)
-        $processes = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+        try { $processes = @(Select-NsSessionProcesses -Processes @(Get-Process -Name $name -ErrorAction SilentlyContinue)) }
+        catch {
+            $Stats.FailedFiles++
+            $running[$processName] = $true
+            Write-Warning "Could not inspect $processName`: $_"
+            continue
+        }
         if ($processes.Count -eq 0) { continue }
         if (-not $ForceMode) { $running[$processName] = $true; continue }
         try {
             foreach ($process in $processes) {
-                Stop-Process -Id $process.Id -Force -ErrorAction Stop
-                [void]$process.WaitForExit(1000)
+                Stop-Process -InputObject $process -Force -ErrorAction Stop
+                if (-not $process.WaitForExit(1000)) { throw "$processName did not exit within one second" }
+            }
+            if (@(Select-NsSessionProcesses -Processes @(Get-Process -Name $name -ErrorAction SilentlyContinue)).Count) {
+                throw "$processName is still running or restarted"
             }
         } catch {
             $Stats.FailedFiles++
@@ -313,19 +308,27 @@ function Assert-NsWindowsPath {
         $Path -match '[\x00-\x1f]' -or $Path -match '[\\/]$') {
         throw "Invalid Windows path: $Path"
     }
-    $full = [IO.Path]::GetFullPath($Path)
-    if ($full.TrimEnd('\') -match '^[A-Za-z]:$') { throw "Refusing drive root: $Path" }
+    $parts = $Path.Substring(3).Split('\')
+    foreach ($part in $parts) {
+        if (-not $part -or $part -match '[. ]$' -or $part -match '~[0-9]+(?:\.|$)' -or
+            $part -match '^(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)') {
+            throw "Ambiguous Windows path component: $Path"
+        }
+    }
     if ($NoReparse) {
-        $part = $full
-        while ($part) {
-            if (Test-Path -LiteralPath $part -ErrorAction Stop) {
-                if ((Get-Item -LiteralPath $part -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "Reparse point in path: $part"
-                }
+        # Check ancestors before looking up descendants, including missing targets.
+        $current = $Path.Substring(0, 3)
+        foreach ($part in $parts) {
+            $current = [IO.Path]::Combine($current, $part)
+            try { $entry = Get-Item -LiteralPath $current -Force -ErrorAction Stop }
+            catch {
+                if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }
+                throw
             }
-            $parent = [IO.Directory]::GetParent($part)
-            if ($null -eq $parent) { break }
-            $part = $parent.FullName
+            if ($entry.PSProvider.Name -ne 'FileSystem' -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Reparse point in path: $current"
+            }
         }
     }
 }
@@ -556,7 +559,8 @@ function Invoke-NsWindowsCleanup {
     $failures = $Stats.FailedFiles
     $startMenu = Join-Path $Config.LocalAppData 'Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
     Invoke-NsWindowsAttempt -Name 'stop Start Menu' -Stats $Stats -Action {
-        Get-Process -Name StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction Stop
+        Select-NsSessionProcesses -Processes @(Get-Process -Name StartMenuExperienceHost -ErrorAction SilentlyContinue) |
+            Stop-Process -Force -ErrorAction Stop
         Start-Sleep -Seconds 1
     }
     foreach ($path in @((Join-Path $startMenu 'LocalState\start.db'),
@@ -577,12 +581,6 @@ function Invoke-NsWindowsCleanup {
                 Invoke-NsWindowsAttempt -Name $path -Stats $Stats -Action { Remove-NsTree -Path $path -Stats $Stats }
             }
         }
-    }
-    Invoke-NsWindowsAttempt -Name 'restart Explorer' -Stats $Stats -Action {
-        Assert-NsWindowsPath -Path $Config.WindowsDirectory -NoReparse
-        Get-Process -Name explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction Stop
-        Start-Sleep -Seconds 2
-        Start-Process -FilePath (Join-Path $Config.WindowsDirectory 'explorer.exe') -ErrorAction Stop
     }
     foreach ($path in @(
         'Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs',
@@ -606,7 +604,14 @@ function Invoke-NsWindowsCleanup {
         Clear-NsWindowsFolderEntries -Path $recent -Stats $Stats -SkipDestinations
     }
     Invoke-NsWindowsAttempt -Name 'thumbnail and icon caches' -Stats $Stats -Action {
-        Clear-NsWindowsFolderEntries -Path (Join-Path $Config.LocalAppData 'Microsoft\Windows\Explorer') -Stats $Stats -Pattern '^(thumbcache_|iconcache)'
+        Assert-NsWindowsPath -Path $Config.WindowsDirectory -NoReparse
+        try {
+            Select-NsSessionProcesses -Processes @(Get-Process -Name explorer -ErrorAction SilentlyContinue) |
+                Stop-Process -Force -ErrorAction Stop
+            Start-Sleep -Seconds 2
+            Clear-NsWindowsFolderEntries -Path (Join-Path $Config.LocalAppData 'Microsoft\Windows\Explorer') -Stats $Stats -Pattern '^(thumbcache_|iconcache)'
+        }
+        finally { Start-Process -FilePath (Join-Path $Config.WindowsDirectory 'explorer.exe') -ErrorAction Stop }
     }
     Invoke-NsWindowsAttempt -Name 'UserAssist' -Stats $Stats -Action {
         Clear-NsWindowsRegistryChildren -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist' -Stats $Stats -Config $Config
@@ -629,12 +634,18 @@ function Invoke-NsWindowsCleanup {
 function Invoke-NsInstallApps {
     param([string]$WingetArchive, [string]$ExpectedWingetHash)
 
+    Assert-NsWindowsPath -Path $WingetArchive -NoReparse
+    if ($ExpectedWingetHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid WinGet archive hash' }
+    $PowerShellPath = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    Assert-NsWindowsPath -Path $PowerShellPath -NoReparse
     # Only installation is elevated. Never execute a student-writable WinGet copy as administrator.
     $Install = {
         $ErrorActionPreference = 'Stop'
-        $TrustedPath = Join-Path $env:ProgramFiles ('nScript-winget-' + [Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $TrustedPath | Out-Null
+        $TrustedPath = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('nScript-winget-' + [Guid]::NewGuid().ToString('N'))
+        Assert-NsWindowsPath -Path $TrustedPath -NoReparse
+        [void][IO.Directory]::CreateDirectory($TrustedPath)
         try {
+            Assert-NsWindowsPath -Path $TrustedPath -NoReparse
             $TrustedArchive = Join-Path $TrustedPath 'winget.zip'
             Copy-Item -LiteralPath $WingetArchive -Destination $TrustedArchive
             if ((Get-FileHash -LiteralPath $TrustedArchive -Algorithm SHA256).Hash -ne $ExpectedWingetHash) {
@@ -668,9 +679,9 @@ function Invoke-NsInstallApps {
         }
     }
     $PathLiteral = "'" + $WingetArchive.Replace("'", "''") + "'"
-    $Setup = "`$WingetArchive = $PathLiteral`n`$ExpectedWingetHash = '$ExpectedWingetHash'`n"
+    $Setup = "function Assert-NsWindowsPath { ${function:Assert-NsWindowsPath} }`n`$WingetArchive = $PathLiteral`n`$ExpectedWingetHash = '$ExpectedWingetHash'`n"
     $Encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Setup + $Install.ToString()))
-    $Process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand $Encoded" -Wait -PassThru
+    $Process = Start-Process -FilePath $PowerShellPath -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand $Encoded" -Wait -PassThru
     if ($Process.ExitCode -ne 0) { throw 'One or more app installs failed. Check the elevated PowerShell window or WinGet logs.' }
     Write-Host 'App installation completed.'
 }
@@ -684,6 +695,10 @@ function Invoke-NsCleanup {
         AppData = $env:APPDATA; LocalAppData = $env:LOCALAPPDATA
         WindowsDirectory = $env:WINDIR
     }
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $variables.ProgramFiles = $env:ProgramW6432
+    }
+    if (-not [Environment]::Is64BitOperatingSystem) { $variables.ProgramFilesX86 = $variables.ProgramFiles }
     foreach ($name in $variables.Keys) {
         if ([string]::IsNullOrWhiteSpace($variables[$name])) { throw "$name environment variable not set" }
         Assert-NsSafePath $variables[$name]
@@ -731,15 +746,19 @@ if ($args.Count -gt 1 -or ($args.Count -eq 1 -and $args[0] -ne '--force') -or
     ($Force -and $args.Count)) { throw 'Usage: nScript.ps1 [-Force | --force] [-InstallApps]' }
 if ($InstallApps) {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'nScript only runs on Windows' }
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'Portable WinGet requires 64-bit Windows; cleanup was not run.' }
     if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { throw 'USERPROFILE environment variable not set' }
     Assert-NsSafePath $env:USERPROFILE
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $PreviousProtocol = [Net.ServicePointManager]::SecurityProtocol
     $WorkPath = Join-Path (Join-Path $env:USERPROFILE '.nScript') ([guid]::NewGuid().ToString('N'))
     $WingetArchive = Join-Path $WorkPath 'winget-portable.zip'
     $WingetPath = Join-Path $WorkPath 'winget-portable\winget.exe'
     $ExpectedWingetHash = '88536696deaa13ea7441df74a62dd782f8cac75e46a23407b63b7ce8d39989cc'
-    New-Item -ItemType Directory -Path $WorkPath -Force | Out-Null
+    Assert-NsSafePath $WorkPath
+    [void][IO.Directory]::CreateDirectory($WorkPath)
     try {
+        Assert-NsSafePath $WorkPath
+        [Net.ServicePointManager]::SecurityProtocol = $PreviousProtocol -bor [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -Uri 'https://clean.meowery.eu/winget-portable.zip' -OutFile $WingetArchive -UseBasicParsing
         if ((Get-FileHash -LiteralPath $WingetArchive -Algorithm SHA256).Hash -ne $ExpectedWingetHash) {
             throw 'Portable WinGet download failed integrity check; cleanup was not run.'
@@ -751,6 +770,14 @@ if ($InstallApps) {
         Invoke-NsCleanup -ForceMode $true
         Invoke-NsInstallApps -WingetArchive $WingetArchive -ExpectedWingetHash $ExpectedWingetHash
     }
-    finally { Remove-Item -LiteralPath $WorkPath -Recurse -Force -ErrorAction SilentlyContinue }
+    finally {
+        [Net.ServicePointManager]::SecurityProtocol = $PreviousProtocol
+        try {
+            Assert-NsSafePath $WorkPath
+            $StagingStats = @{ DeletedFiles = 0; DeletedFolders = 0; SkippedFiles = 0; FailedFiles = 0 }
+            Remove-NsTree -Path $WorkPath -Stats $StagingStats
+            if ($StagingStats.SkippedFiles) { Write-Warning "Protected entries remain in installer staging directory $WorkPath" }
+        } catch { Write-Warning "Could not remove installer staging directory $WorkPath`: $_" }
+    }
 }
 else { Invoke-NsCleanup -ForceMode ($Force -or $args.Count -eq 1) }

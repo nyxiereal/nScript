@@ -1,5 +1,6 @@
 # Keep development files private; serve the cleaner and pinned WinGet bundle.
 test-*.ps1
+test-*.mjs
 Makefile
 build.fish
 readme.md

@@ -2,8 +2,16 @@
 $ErrorActionPreference = 'Stop'
 $Base = $PSScriptRoot
 Push-Location $Base
-try { & node build.mjs; if ($LASTEXITCODE -ne 0) { throw 'Static build failed' } }
+try {
+    & node test-build.mjs
+    if ($LASTEXITCODE -ne 0) { throw 'Build fixture checks failed' }
+    & node build.mjs
+    if ($LASTEXITCODE -ne 0) { throw 'Static build failed' }
+}
 finally { Pop-Location }
+$Output = Join-Path $Base 'public'
+if (((Get-ChildItem -LiteralPath $Output -Force | Sort-Object Name | ForEach-Object Name) -join ',') -cne
+    'force.ps1,install.ps1,nScript.ps1,winget-portable.zip') { throw 'Build must publish only the four current artifacts' }
 
 $Param = 'param([switch]$Force, [switch]$InstallApps)'
 $Source = [IO.File]::ReadAllText((Join-Path $Base 'nScript.ps1')).TrimStart([char]0xfeff)
@@ -21,8 +29,13 @@ foreach ($Name in $Variants.Keys) {
     # Evaluate only the first line, never the actual cleaner/installer.
     if ((Invoke-Expression (($Body -split '\r?\n', 2)[0] + "`n42")) -ne 42) { throw "$Name has an invalid inline header" }
     $Tokens = $null; $Errors = $null
-    [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$Tokens, [ref]$Errors) | Out-Null
+    $Ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$Tokens, [ref]$Errors)
     if ($Errors.Count) { throw "$Name has syntax errors: $Errors" }
+    # Evaluate only the parameter block and a harmless result, never the cleaner body.
+    $Defaults = & ([scriptblock]::Create($Ast.ParamBlock.Extent.Text + "`n[pscustomobject]@{ Force = [bool]`$Force; InstallApps = [bool]`$InstallApps }"))
+    if ($Defaults.Force -ne ($Name -eq 'force.ps1') -or $Defaults.InstallApps -ne ($Name -eq 'install.ps1')) {
+        throw "Wrong mode defaults: $Name"
+    }
     if ($Body -match '(?i)Invoke-WebRequest[^\r\n]*\.ps1|(?i)-File\s+\$|(?i)cmd\.exe|(?i)ExecutionPolicy\s+Bypass') {
         throw "$Name must never download or execute another script"
     }
@@ -45,8 +58,21 @@ foreach ($Pattern in @(
     'Copy-Item -LiteralPath \$WingetArchive -Destination \$TrustedArchive',
     'Get-FileHash -LiteralPath \$TrustedArchive',
     '& \$WingetPath @Options',
-    '-Verb RunAs -ArgumentList "-NoProfile -EncodedCommand \$Encoded"'
+    '-FilePath \$PowerShellPath -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand \$Encoded"',
+    [regex]::Escape("[Environment]::GetFolderPath('System')"),
+    [regex]::Escape("[Environment]::GetFolderPath('ProgramFiles')")
 )) { if ($Source -notmatch $Pattern) { throw "Missing installer safety check: $Pattern" } }
+$WorkValidation = $Source.IndexOf('Assert-NsSafePath $WorkPath')
+$WorkCreation = $Source.IndexOf('[void][IO.Directory]::CreateDirectory($WorkPath)')
+if ($WorkValidation -lt 0 -or $WorkCreation -le $WorkValidation -or
+    $Source -match 'New-Item[^\r\n]*-Path \$(WorkPath|TrustedPath)') {
+    throw 'Validate staging ancestors before creating directories and avoid wildcard path creation'
+}
+if ($Source -notmatch 'Is64BitOperatingSystem' -or
+    $Source -notmatch 'SecurityProtocol = \$PreviousProtocol\s' -or
+    $Source -notmatch 'Assert-NsWindowsPath -Path \$TrustedPath -NoReparse') {
+    throw 'Installer must check architecture and trusted paths, and restore TLS settings'
+}
 $Steps = @('winget-portable.zip'' -OutFile', 'Get-FileHash -LiteralPath $WingetArchive', '& $WingetPath --version', 'Invoke-NsCleanup -ForceMode $true', 'Invoke-NsInstallApps -WingetArchive')
 $Positions = @($Steps | ForEach-Object { $Source.LastIndexOf($_) })
 if ($Positions -contains -1 -or ($Positions -join ',') -ne (($Positions | Sort-Object) -join ',') -or

@@ -17,6 +17,26 @@ if ($validator.Count -ne 1) { throw 'Missing Windows path validator' }
 Invoke-Expression $validator[0].Extent.Text
 Assert-NsWindowsPath -Path 'C:\Users\Student[1]'
 Assert-NsWindowsPath -Path 'C:\Users\Student[1]\.nScript\registry-backups'
+foreach ($bad in @('', 'C:\', 'C:relative', '\\server\share', '\\?\C:\Users',
+    'C:\Users\..\Windows', 'C:\Users\.\Student', 'C:\Users\\Student',
+    'C:/Users/Student', 'C:\Users\Student\', 'C:\Users\Student.', 'C:\Users\Student ',
+    'C:\Users\STUDEN~1', 'C:\Users\STUDEN~1.txt', 'C:\Users\NUL', 'C:\Users\COM1.txt',
+    'C:\Users\Student*', 'C:\Users\Student?', 'C:\Users\Student:stream', "C:\Users\Student`n")) {
+    $rejected = $false
+    try { Assert-NsWindowsPath -Path $bad }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw "Accepted ambiguous or invalid Windows path: $bad" }
+}
+# Confirm destructive callers select the session and restart Explorer after cache clearing.
+$text = [IO.File]::ReadAllText($source)
+if (($text | Select-String -AllMatches 'Get-Process -Name').Matches.Count -ne
+    ($text | Select-String -AllMatches 'Select-NsSessionProcesses -Processes @\(Get-Process -Name').Matches.Count) {
+    throw 'Every process query must filter the current Windows session'
+}
+if ($text -notmatch 'if \(-not \$process\.WaitForExit\(1000\)\)' -or
+    $text -notmatch '(?s)Stop-Process -Force -ErrorAction Stop\s+Start-Sleep -Seconds 2\s+Clear-NsWindowsFolderEntries.*?finally \{ Start-Process') {
+    throw 'Wait for browser exits and clear Explorer caches before restarting the shell'
+}
 $pure = @($functions | Where-Object Name -eq 'Merge-NsFirefoxExtensionSettings')
 if ($pure.Count -ne 1) { throw 'Missing pure Firefox JSON merge function' }
 # Only evaluate the AST-extracted, registry-free JSON function, never the full source.

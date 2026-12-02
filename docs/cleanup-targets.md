@@ -11,7 +11,7 @@ Both modes run all three phases, in order. Neither is a preview, and neither ask
 | Phase | Normal | Force |
 | --- | --- | --- |
 | 1. General files and app folders | Deletes eligible files whose **last-modified time** is more than 24 hours old | Deletes eligible files regardless of age |
-| 2. Browser/client folders | Skips a configured process's targets when that process is running; otherwise removes them regardless of age | Attempts to stop configured processes; a reported stop failure skips that group's targets. Otherwise removes targets regardless of age, retrying failed removal once |
+| 2. Browser/client folders | Skips a configured process's targets when that process is running; otherwise removes them regardless of age | Attempts to stop configured processes; a reported stop failure, exit timeout, or detected restart skips that group's targets. Otherwise removes targets regardless of age, retrying failed removal once |
 | 3. Windows cleanup and settings | Clears history/caches/recycle bin, restarts Explorer and applies settings | Same operations as normal |
 
 The 24-hour rule is **not a global safety window**. A new browser profile or recent-item shortcut can be removed by a later phase. Some paths overlap between phases: skipping a running browser in phase 2 does not exempt its overlapping phase-1 targets or prevent policy changes in phase 3.
@@ -22,7 +22,7 @@ The age cutoff uses `LastWriteTime`, not download time, creation time or last ac
 
 ### Personal files and existing app targets
 
-The current configuration contains **140 general path entries**, including the original 118 targets and 22 researched additions below. Entries can overlap; this is not a count of unique apps or files.
+The target list contains **140 general path entries**, including the original 118 targets and 22 researched additions below. Identical resolved paths are scanned once, so 32-bit Windows has 138 general targets when its two Program Files roots coincide. Entries can overlap; this is not a count of unique apps or files.
 
 - Personal folders: Downloads, Documents, Desktop, Videos, Music, Pictures, 3D Objects, Saved Games, Contacts, Links and Favorites.
 - Temporary/history data: the profile's `AppData\Local\Temp`, recent items, selected Internet/Office caches, clipboard data, crash dumps and `.cache`.
@@ -34,7 +34,7 @@ The current configuration contains **140 general path entries**, including the o
 
 ### Browser and client data
 
-Phase 2 has **39 paths across 20 process groups**:
+Phase 2 has **39 paths across 19 process groups**:
 
 - Firefox, Chrome, Edge, Opera, Opera GX, Brave, Vivaldi, AVG Secure Browser and Avast Secure Browser.
 - Yandex, Torch, Chromium, Internet Explorer, Maxthon, SeaMonkey, Waterfox, Pale Moon, Slimjet and Cent Browser.
@@ -44,14 +44,14 @@ This is broader than clearing caches: Firefox profile directories and `profiles.
 
 Only the configured process groups get the phase-2 running-process check. Adding a game launcher to the general list does **not** make nScript stop it first. Locked files can therefore remain.
 
-Process matching is by name, with **no account/session filter**. Another user's running browser can cause normal-mode targets to be skipped. With sufficient permissions, force mode can stop other users' matching browsers/OneDrive; Explorer and Start Menu process operations in phase 3 have the same cross-session risk in either mode.
+Process matching is by name within the **current Windows session**, including Explorer and Start Menu operations. Other Windows sessions are excluded. This does not check process ownership within the same session, so use the intended account and avoid applications launched as another account. Opera and Opera GX share the `opera.exe` group because both use that executable name.
 
 ### Windows changes in both modes
 
 Phase 3 attempts to:
 
 - Stop `StartMenuExperienceHost`, remove selected Start Menu database/TileDataLayer files, and clear matching CloudStore tile entries. Older Windows 10 builds also get legacy TileDataLayer/cache cleanup.
-- Restart Windows Explorer. The desktop/taskbar may disappear briefly; this is not restricted to force mode.
+- Stop Windows Explorer while clearing thumbnail/icon caches, then restart it in `finally`. The desktop/taskbar may disappear briefly; this is not restricted to force mode.
 - Clear Recent Items, automatic/custom jump-list destinations, thumbnail/icon caches, and Explorer `RecentDocs`, `TypedPaths`, `RunMRU`, `UserAssist` and common Open/Save dialog history.
 - Enable Windows/app dark mode.
 - Apply the Firefox and Chrome policies below.
@@ -89,9 +89,9 @@ These extension exclusions **do not apply to phase-2 or phase-3 tree removal**. 
 
 ### Protected paths
 
-File-tree traversal preserves directories whose names start with `GT Works3` or `GX Works3`, case-insensitively, including their descendants. `GX Works3 backup` qualifies; an unrelated project directory does not. Reparse points such as junctions/symlinks are skipped or rejected, including when an ancestor is a reparse point.
+File-tree traversal preserves directories whose names start with `GT Works3` or `GX Works3`, case-insensitively, including their descendants. `GX Works3 backup` qualifies; an unrelated project directory does not. Reparse points such as junctions/symlinks are skipped or rejected, including when an ancestor is a reparse point. Validation and deletion are separate operations; these checks do not provide atomic protection if another process replaces paths during cleanup. Close applications and keep the target trees idle.
 
-The path guard also refuses drive roots and the following critical subtrees:
+The path guard also refuses drive roots and the following critical subtrees on every local drive. These examples use C:
 
 ```text
 C:\Windows\System32
@@ -100,7 +100,7 @@ C:\Program Files\Windows NT
 C:\Program Files (x86)\Windows NT
 ```
 
-That is not a blanket exemption for every path under Windows or Program Files. Invalid, relative, device-style and short-name paths may be rejected rather than cleaned. Do not weaken the guard to force a run through an unexpected path.
+That is not a blanket exemption for every path under Windows or Program Files. Invalid, relative, device-style and short-name paths are rejected. Components with trailing dots/spaces, wildcard or stream syntax, and reserved device names are rejected too, including names discovered during traversal. Do not weaken the guard to force a run through an unexpected path.
 
 **Recycle-bin emptying is a separate native Windows operation.** It does not inspect recycled items against the script's extension or protected-directory rules. A previously deleted protected project is not safe merely because it had a protected name.
 
